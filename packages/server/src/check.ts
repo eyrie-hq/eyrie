@@ -4,7 +4,7 @@
  * from the index, raw text for the files the engine never parses (.env,
  * SQL migrations, Firebase rules), and the code-level call graph.
  */
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { runChecks, type CheckInput, type FileCheckFacts, type Finding, type Severity } from '@eyrie/checks';
 import { DEFAULT_IGNORED_DIRS, type GraphEngine } from '@eyrie/engine';
@@ -26,33 +26,33 @@ function isSidecar(name: string): boolean {
 }
 
 /** Files the engine never indexes but the rules read as text. Ignore rules do not apply: an ignored .env is still worth reporting when tracked. */
-function findSidecars(root: string): string[] {
+async function findSidecars(root: string): Promise<string[]> {
   const out: string[] = [];
-  const walk = (dir: string): void => {
+  const walk = async (dir: string): Promise<void> => {
     if (out.length >= MAX_SIDECARS) return;
     let entries;
     try {
-      entries = readdirSync(join(root, dir), { withFileTypes: true });
+      entries = await readdir(join(root, dir), { withFileTypes: true });
     } catch {
       return;
     }
     for (const entry of entries) {
       const rel = dir ? `${dir}/${entry.name}` : entry.name;
       if (entry.isDirectory()) {
-        if (!DEFAULT_IGNORED_DIRS.has(entry.name) && entry.name !== '.git') walk(rel);
+        if (!DEFAULT_IGNORED_DIRS.has(entry.name) && entry.name !== '.git') await walk(rel);
       } else if (entry.isFile() && isSidecar(entry.name)) {
         out.push(rel);
       }
       if (out.length >= MAX_SIDECARS) return;
     }
   };
-  walk('');
+  await walk('');
   return out.sort();
 }
 
-function readSidecar(root: string, rel: string): string | null {
+async function readSidecar(root: string, rel: string): Promise<string | null> {
   try {
-    const text = readFileSync(join(root, rel), 'utf8');
+    const text = await readFile(join(root, rel), 'utf8');
     return text.length <= MAX_SIDECAR_BYTES ? text : null;
   } catch {
     return null;
@@ -60,20 +60,24 @@ function readSidecar(root: string, rel: string): string | null {
 }
 
 export async function runHealthCheck(engine: GraphEngine, opts: { onlyFiles?: string[] } = {}): Promise<HealthSummary> {
+  const sidecars: FileCheckFacts[] = [];
+  for (const rel of await findSidecars(engine.root)) {
+    if (engine.index.files.has(rel)) continue;
+    const text = await readSidecar(engine.root, rel);
+    if (text === null) continue;
+    // Only .env files use tracked/ignored, so only they pay for a git call.
+    const envFile = /^\.env(\..+)?$/.test(rel.split('/').pop()!);
+    sidecars.push({ path: rel, text, ignored: envFile && engine.isIgnored(rel), tracked: envFile && (await isTracked(engine.root, rel)) });
+  }
+
+  // Capture parsed facts and their graph together after sidecar I/O, while no batch can interleave.
   const files: FileCheckFacts[] = [];
   for (const path of engine.index.files) {
     files.push({ path, facts: engine.index.getFacts(path), ignored: engine.isIgnored(path), tracked: false });
   }
-  const seen = new Set(files.map((f) => f.path));
-  for (const rel of findSidecars(engine.root)) {
-    if (seen.has(rel)) continue;
-    const text = readSidecar(engine.root, rel);
-    if (text === null) continue;
-    // Only .env files use tracked/ignored, so only they pay for a git call.
-    const envFile = /^\.env(\..+)?$/.test(rel.split('/').pop()!);
-    files.push({ path: rel, text, ignored: envFile && engine.isIgnored(rel), tracked: envFile && (await isTracked(engine.root, rel)) });
+  for (const file of sidecars) {
+    if (!engine.index.files.has(file.path)) files.push(file);
   }
-
   const calls = new Map<string, string[]>();
   for (const edge of engine.index.store.edges()) {
     if (edge.kind !== 'CALLS') continue;

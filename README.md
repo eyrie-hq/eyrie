@@ -93,6 +93,8 @@ This builds the UI, indexes the repository, and opens `http://127.0.0.1:4319/?to
 
 Options: `--port <n>`, `--host <h>`, `--token <t>`, `--no-open`, `--no-watch` (index once), `--reset` (ignore the cache), `--ai <backend>` and `--ai-model <m>` — the backend is `claude`, `codex`, `muse` or `openai`, and turns on notes on commits and answers to questions (see [Commit history and AI notes](#commit-history-and-ai-notes)).
 
+For a repository on a network share that misses native file change notifications, set `CHOKIDAR_USEPOLLING=1` in the CLI environment to keep live updates enabled. A slow share can delay map updates and Health results while the viewer continues serving the last indexed graph.
+
 The same command has two more jobs: `eyrie mcp` serves the repository to coding agents, and `eyrie init-agents` tells the repository's agents that it is there. `eyrie --help` lists everything.
 
 ## Use it from a coding agent (MCP)

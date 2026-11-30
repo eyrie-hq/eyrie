@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { access, readFile } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import JSON5 from 'json5';
 import type { AliasConfig, GoModule, ProjectConfig, WorkspacePackage } from '@eyrie/graph';
@@ -59,9 +59,9 @@ const MANIFEST_FRAMEWORKS: [RegExp, RegExp, string][] = [
   [/Cargo\.toml$/, /^\s*sea-orm\s*=/m, 'sea-orm'],
 ];
 
-function readText(file: string): string | null {
+async function readText(file: string): Promise<string | null> {
   try {
-    return readFileSync(file, 'utf8');
+    return await readFile(file, 'utf8');
   } catch {
     return null;
   }
@@ -73,17 +73,18 @@ interface TsconfigPaths {
   pathsBase?: string;
 }
 
-function readJson(file: string): Record<string, unknown> | null {
+async function readJson(file: string): Promise<Record<string, unknown> | null> {
   try {
-    return JSON5.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    return JSON5.parse(await readFile(file, 'utf8')) as Record<string, unknown>;
   } catch {
     return null;
   }
 }
 
-function readTsconfig(root: string, file: string, depth = 0): TsconfigPaths {
-  const json = readJson(file);
-  if (!json || depth > 8) return {};
+async function readTsconfig(root: string, file: string, depth = 0): Promise<TsconfigPaths> {
+  if (depth > 8) return {};
+  const json = await readJson(file);
+  if (!json) return {};
   let merged: TsconfigPaths = {};
   const ext = json.extends;
   for (const parent of Array.isArray(ext) ? ext : ext ? [ext] : []) {
@@ -91,8 +92,13 @@ function readTsconfig(root: string, file: string, depth = 0): TsconfigPaths {
     const candidates = parent.startsWith('.')
       ? [resolve(dirname(file), parent), resolve(dirname(file), `${parent}.json`)]
       : [join(root, 'node_modules', parent), join(root, 'node_modules', `${parent}.json`), join(root, 'node_modules', parent, 'tsconfig.json')];
-    const found = candidates.find((c) => existsSync(c) && c.endsWith('.json'));
-    if (found) merged = { ...merged, ...readTsconfig(root, found, depth + 1) };
+    for (const candidate of candidates) {
+      if (!candidate.endsWith('.json')) continue;
+      const exists = await access(candidate).then(() => true, () => false);
+      if (!exists) continue;
+      merged = { ...merged, ...(await readTsconfig(root, candidate, depth + 1)) };
+      break;
+    }
   }
   const co = (json.compilerOptions ?? {}) as { baseUrl?: string; paths?: Record<string, string[]> };
   if (typeof co.baseUrl === 'string') merged.baseUrl = resolve(dirname(file), co.baseUrl);
@@ -127,8 +133,8 @@ export interface LoadedConfig {
 }
 
 /** Reads tsconfig/jsconfig path aliases, workspace packages, Go modules and frameworks (from every ecosystem's manifest). */
-export function loadProjectConfig(root: string, configFiles: string[]): LoadedConfig {
-  const rootPkg = readJson(join(root, 'package.json'));
+export async function loadProjectConfig(root: string, configFiles: string[]): Promise<LoadedConfig> {
+  const rootPkg = await readJson(join(root, 'package.json'));
   const name = (typeof rootPkg?.name === 'string' && rootPkg.name) || basename(root);
   const frameworks = new Set<string>();
   const workspaces: WorkspacePackage[] = [];
@@ -140,18 +146,18 @@ export function loadProjectConfig(root: string, configFiles: string[]): LoadedCo
     const abs = join(root, file);
     const base = basename(file);
     if (base === 'go.mod') {
-      const path = /^module\s+"?([^\s"]+)"?/m.exec(readText(abs) ?? '')?.[1];
+      const path = /^module\s+"?([^\s"]+)"?/m.exec((await readText(abs)) ?? '')?.[1];
       const dir = toPosix(dirname(file));
       if (path) goModules.push({ dir: dir === '.' ? '' : dir, path });
     }
     const manifest = MANIFEST_FRAMEWORKS.filter(([pattern]) => pattern.test(base));
     if (manifest.length) {
-      const text = readText(abs) ?? '';
+      const text = (await readText(abs)) ?? '';
       for (const [, dep, fw] of manifest) if (dep.test(text)) frameworks.add(fw);
       continue;
     }
     if (base === 'package.json') {
-      const pkg = readJson(abs);
+      const pkg = await readJson(abs);
       if (!pkg) continue;
       for (const field of ['dependencies', 'devDependencies', 'peerDependencies']) {
         for (const dep of Object.keys((pkg[field] as Record<string, string> | undefined) ?? {})) {
@@ -163,7 +169,7 @@ export function loadProjectConfig(root: string, configFiles: string[]): LoadedCo
       if (dir !== '.' && typeof pkg.name === 'string') workspaces.push({ name: pkg.name, dir, entry: packageEntry(pkg) });
       continue;
     }
-    const ts = readTsconfig(root, abs);
+    const ts = await readTsconfig(root, abs);
     if (!ts.paths && !ts.baseUrl) continue;
     const scope = toPosix(dirname(file)) === '.' ? '' : toPosix(dirname(file));
     const alias = aliasByScope.get(scope) ?? { scope, paths: [] };

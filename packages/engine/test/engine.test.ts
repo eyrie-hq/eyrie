@@ -91,9 +91,9 @@ describe('GraphEngine', () => {
     writeFileSync(join(dir, '.env'), 'SECRET=1');
     engine = new GraphEngine({ root: dir, dataDir, watch: false });
     await engine.start();
-    expect(engine.readSource('.env')).toBeNull();
-    expect(engine.readSource('../etc/passwd')).toBeNull();
-    expect(engine.readSource('src/lib/prisma.ts')?.lines[0]).toContain('PrismaClient');
+    expect(await engine.readSource('.env')).toBeNull();
+    expect(await engine.readSource('../etc/passwd')).toBeNull();
+    expect((await engine.readSource('src/lib/prisma.ts'))?.lines[0]).toContain('PrismaClient');
   });
 
   it('starts several engines on one cache without locking it out', async () => {
