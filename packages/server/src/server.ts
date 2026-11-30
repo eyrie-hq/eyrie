@@ -120,7 +120,7 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
       const file = url.searchParams.get('file') ?? '';
       const start = Number(url.searchParams.get('start') ?? 1);
       const end = Number(url.searchParams.get('end') ?? start + 80);
-      const src = engine.readSource(file, start, end);
+      const src = await engine.readSource(file, start, end);
       return src ? json(res, 200, src) : json(res, 404, { error: 'not an indexed source file' });
     }
     if (req.method === 'GET' && path === '/api/commits') {

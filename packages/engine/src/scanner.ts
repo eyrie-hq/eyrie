@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { readFile, readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import ignore, { type Ignore } from 'ignore';
 import { detectLanguage } from '@eyrie/parser';
@@ -46,26 +46,32 @@ export function isSourceFile(rel: string): boolean {
 export class IgnoreRules {
   private rules = new Map<string, Ignore>();
 
-  constructor(private readonly root: string) {
-    this.loadDir('');
+  private constructor(private readonly root: string) {}
+
+  static async load(root: string): Promise<IgnoreRules> {
+    const rules = new IgnoreRules(root);
+    await rules.loadDir('');
+    return rules;
   }
 
-  private loadDir(dir: string): void {
+  private async loadDir(dir: string): Promise<void> {
     const ig = ignore();
     let found = false;
     for (const name of ['.gitignore', '.eyrieignore']) {
-      const file = join(this.root, dir, name);
-      if (existsSync(file)) {
-        ig.add(readFileSync(file, 'utf8'));
+      try {
+        ig.add(await readFile(join(this.root, dir, name), 'utf8'));
         found = true;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== 'ENOENT' && code !== 'ENOTDIR') throw err;
       }
     }
     if (found) this.rules.set(dir, ig);
   }
 
   /** Called while walking so nested ignore files are picked up. */
-  enterDir(dir: string): void {
-    if (dir && !this.rules.has(dir)) this.loadDir(dir);
+  async enterDir(dir: string): Promise<void> {
+    if (dir && !this.rules.has(dir)) await this.loadDir(dir);
   }
 
   ignores(rel: string, isDir: boolean): boolean {
@@ -93,34 +99,37 @@ export interface ScanResult {
   configs: string[];
 }
 
-export function scanRepository(root: string, rules: IgnoreRules): ScanResult {
+export async function scanRepository(root: string, rules: IgnoreRules): Promise<ScanResult> {
   const sources: ScannedFile[] = [];
   const configs: string[] = [];
-  const walk = (dir: string) => {
-    rules.enterDir(dir);
+  const walk = async (dir: string): Promise<void> => {
+    await rules.enterDir(dir);
     let entries;
     try {
-      entries = readdirSync(join(root, dir), { withFileTypes: true });
+      entries = await readdir(join(root, dir), { withFileTypes: true });
     } catch {
       return;
     }
     for (const entry of entries) {
       const rel = dir ? `${dir}/${entry.name}` : entry.name;
       if (entry.isDirectory()) {
-        if (!rules.ignores(rel, true)) walk(rel);
+        if (!rules.ignores(rel, true)) await walk(rel);
       } else if (entry.isFile()) {
         if (isConfigFile(rel)) {
           if (!rules.ignores(rel, false)) configs.push(rel);
           continue;
         }
         if (!isSourceFile(rel) || rules.ignores(rel, false)) continue;
-        const st = statSync(join(root, rel));
-        if (st.size > MAX_FILE_BYTES) continue;
+        const st = await stat(join(root, rel)).catch((err: NodeJS.ErrnoException) => {
+          if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') throw err;
+          return null;
+        });
+        if (!st || st.size > MAX_FILE_BYTES) continue;
         sources.push({ path: rel, size: st.size, mtimeMs: st.mtimeMs });
       }
     }
   };
-  walk('');
+  await walk('');
   sources.sort((a, b) => a.path.localeCompare(b.path));
   configs.sort();
   return { sources, configs };

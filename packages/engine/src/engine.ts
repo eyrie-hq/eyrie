@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join, relative, resolve, sep } from 'node:path';
 import { watch, type FSWatcher } from 'chokidar';
@@ -109,11 +109,12 @@ export class GraphEngine extends EventEmitter<{ batch: [EngineBatch]; error: [Er
 
   async start(): Promise<void> {
     const t0 = performance.now();
-    if (!existsSync(this.root) || !statSync(this.root).isDirectory()) throw new Error(`Not a directory: ${this.root}`);
-    this.rules = new IgnoreRules(this.root);
-    const scan = scanRepository(this.root, this.rules);
+    const rootStat = await stat(this.root).catch(() => null);
+    if (!rootStat?.isDirectory()) throw new Error(`Not a directory: ${this.root}`);
+    this.rules = await IgnoreRules.load(this.root);
+    const scan = await scanRepository(this.root, this.rules);
     this.configFiles = scan.configs;
-    const loaded = loadProjectConfig(this.root, scan.configs);
+    const loaded = await loadProjectConfig(this.root, scan.configs);
     this.config = loaded.config;
     this.repo = { name: loaded.name, root: this.root, frameworks: loaded.config.frameworks };
     this.index = new GraphIndex({ repoName: loaded.name, config: loaded.config });
@@ -132,7 +133,7 @@ export class GraphEngine extends EventEmitter<{ batch: [EngineBatch]; error: [Er
         reused++;
         continue;
       }
-      const content = this.readText(f.path);
+      const content = await this.readText(f.path);
       if (content === null) continue;
       const hash = contentHash(content);
       const facts = hit?.hash === hash ? hit.facts : await this.parser.parse(f.path, content);
@@ -207,9 +208,9 @@ export class GraphEngine extends EventEmitter<{ batch: [EngineBatch]; error: [Er
   }
 
   /** Only indexed source files can be read; secrets and other files cannot. */
-  readSource(file: string, start = 1, end = start + 80): { file: string; start: number; end: number; lines: string[]; total: number } | null {
+  async readSource(file: string, start = 1, end = start + 80): Promise<{ file: string; start: number; end: number; lines: string[]; total: number } | null> {
     if (!this.index.files.has(file) || SENSITIVE.test(file)) return null;
-    const text = this.readText(file);
+    const text = await this.readText(file);
     if (text === null) return null;
     const all = text.split('\n');
     const s = Math.max(1, start);
@@ -278,7 +279,7 @@ export class GraphEngine extends EventEmitter<{ batch: [EngineBatch]; error: [Er
 
     for (const [rel, kind] of batch) {
       if (basename(rel) === '.gitignore') {
-        this.rules = new IgnoreRules(this.root);
+        this.rules = await IgnoreRules.load(this.root);
         continue;
       }
       if (isConfigFile(rel)) {
@@ -288,9 +289,19 @@ export class GraphEngine extends EventEmitter<{ batch: [EngineBatch]; error: [Er
         continue;
       }
       if (!isSourceFile(rel)) continue;
-      const abs = join(this.root, rel);
-      const gone = kind === 'unlink' || !existsSync(abs) || this.rules.ignores(rel, false);
-      if (gone) {
+      let st = null;
+      if (kind !== 'unlink' && !this.rules.ignores(rel, false)) {
+        try {
+          st = await stat(join(this.root, rel));
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+            this.log(`Could not stat ${rel}: ${(err as Error).message}`);
+            continue;
+          }
+        }
+      }
+      if (!st) {
         if (this.index.files.has(rel)) {
           updates.push({ path: rel, facts: null });
           files.push({ file: rel, change: 'unlink' });
@@ -299,9 +310,8 @@ export class GraphEngine extends EventEmitter<{ batch: [EngineBatch]; error: [Er
         }
         continue;
       }
-      const st = statSync(abs);
       if (st.size > MAX_FILE_BYTES) continue;
-      const content = this.readText(rel);
+      const content = await this.readText(rel);
       if (content === null) continue;
       const hash = contentHash(content);
       if (this.fileHashes.get(rel) === hash) continue;
@@ -314,7 +324,7 @@ export class GraphEngine extends EventEmitter<{ batch: [EngineBatch]; error: [Er
     }
 
     if (configChanged) {
-      const loaded = loadProjectConfig(this.root, this.configFiles);
+      const loaded = await loadProjectConfig(this.root, this.configFiles);
       if (JSON.stringify(loaded.config) !== JSON.stringify(this.config)) {
         this.config = loaded.config;
         this.repo = { ...this.repo, frameworks: loaded.config.frameworks };
@@ -368,9 +378,9 @@ export class GraphEngine extends EventEmitter<{ batch: [EngineBatch]; error: [Er
     }
   }
 
-  private readText(rel: string): string | null {
+  private async readText(rel: string): Promise<string | null> {
     try {
-      return readFileSync(join(this.root, rel), 'utf8');
+      return await readFile(join(this.root, rel), 'utf8');
     } catch {
       return null;
     }
